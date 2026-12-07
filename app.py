@@ -1,18 +1,19 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import logging
 import os
 import re
 import smtplib
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -22,6 +23,9 @@ log = logging.getLogger("division2-watch")
 
 PAGE_URL = "https://www.ubisoft.com/en-us/game/the-division/the-division-2/status"
 WIDGET_URL = "https://ubistatic-a.akamaihd.net/0115/tctd2/status.html"
+MAINTENANCE_URL = "https://www.ubisoft.com/en-us/help/article/000117826"
+STATUS_API_URL = os.environ.get("UBISOFT_STATUS_API_URL", "").strip()
+ACTIVE_POLL_SECONDS = 180
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SETTINGS_PATH = DATA_DIR / "settings.json"
 STATE_PATH = DATA_DIR / "state.json"
@@ -44,6 +48,8 @@ STATUS_LABELS = {
     "maintenance": "Maintenance",
     "problems": "Problems",
     "outage": "Outage",
+    "verifying": "Verifying / Potentially Extended",
+    "unknown": "Unknown / Unverified",
 }
 
 
@@ -114,12 +120,18 @@ def get_initial_state() -> dict:
         "last_checked": None, "last_change": None,
         "error": "Waiting for the first check.", "notification_error": None,
         "pending_notification": None, "source": WIDGET_URL,
+        "provenance": "empty_payload", "reason": "Waiting for the first check.",
+        "sources": {}, "transitions": [], "scheduled_maintenance": None,
     }
     stored = read_json(STATE_PATH, {})
     result.update(stored)
     if "pending_notification" not in stored and stored.get("pending_recovery"):
         result["pending_notification"] = "operational"
     result.pop("pending_recovery", None)
+    if not isinstance(result.get("sources"), dict):
+        result["sources"] = {}
+    if not isinstance(result.get("transitions"), list):
+        result["transitions"] = []
     return result
 
 
@@ -146,7 +158,9 @@ class PageSignals(HTMLParser):
         values = {key.lower(): value or "" for key, value in attrs}
         self.attributes.append(" ".join(values.values()))
         for key in ("data-status", "data-state"):
-            self.explicit.extend(state_from_text(values.get(key, "")))
+            state = _status_value(values.get(key, ""))
+            if state:
+                self.explicit.append(state)
 
     def handle_endtag(self, tag):
         if tag in ("script", "style", "noscript") and self.ignored_tags:
@@ -163,56 +177,399 @@ def detect_live_status(document: str) -> str | None:
     explicit = list(dict.fromkeys(parser.explicit))
     if len(explicit) == 1:
         return explicit[0]
-    if explicit:
+    # Visible words, class names, titles, and image labels may be a static
+    # legend. Only explicit live state attributes count as confirmation.
+    return None
+
+
+def _status_value(value) -> str | None:
+    if not isinstance(value, str):
         return None
+    normalized = re.sub(r"[^a-z]+", " ", value.lower()).strip()
+    exact = {
+        "operational": "operational", "online": "operational", "available": "operational",
+        "up": "operational", "normal": "operational", "all systems normal": "operational",
+        "all systems operational": "operational", "maintenance": "maintenance",
+        "maintaining": "maintenance", "problems": "problems", "problem": "problems",
+        "degraded": "problems", "limited service": "problems", "partial outage": "problems",
+        "outage": "outage", "outages": "outage", "offline": "outage", "down": "outage",
+        "unavailable": "outage", "interrupted": "outage",
+    }
+    return exact.get(normalized)
 
-    # The Ubisoft display includes one icon for each state as a legend.
-    # A state appearing again in accessible image or title attributes is a
-    # live signal; the legend by itself is deliberately treated as unknown.
-    attribute_states = state_from_text(" ".join(parser.attributes))
-    counts = {state: attribute_states.count(state) for state in STATES}
-    extras = {state: max(0, count - 1) for state, count in counts.items()}
-    winners = [state for state, count in extras.items() if count == max(extras.values()) and count > 0]
-    if len(winners) == 1:
-        return winners[0]
-    if winners:
+
+def json_payload_shape(value, depth: int = 0):
+    if isinstance(value, dict):
+        if depth >= 3:
+            return {"type": "object", "keys": sorted(str(key) for key in value)[:40]}
+        return {str(key): json_payload_shape(item, depth + 1) for key, item in list(value.items())[:40]}
+    if isinstance(value, list):
+        return {"type": "array", "length": len(value), "item": json_payload_shape(value[0], depth + 1) if value else None}
+    return "string" if isinstance(value, str) else "boolean" if isinstance(value, bool) else "number" if isinstance(value, (int, float)) else "null"
+
+
+def parse_live_api_payload(payload) -> tuple[str | None, dict]:
+    """Read status values only from structured status/state fields, never legend text."""
+    status_keys = {"status", "state", "currentstatus", "servicestatus", "overallstatus", "healthstatus"}
+    platform_keys = {"platform", "platformname", "system", "systemname", "client"}
+    found: dict[str, str] = {}
+
+    def statuses_in(value) -> list[str]:
+        if isinstance(value, str):
+            state = _status_value(value)
+            return [state] if state else []
+        if isinstance(value, list):
+            return [state for item in value for state in statuses_in(item)]
+        if isinstance(value, dict):
+            result = []
+            for key, item in value.items():
+                if re.sub(r"[^a-z]", "", str(key).lower()) in status_keys | {"name", "label", "value"}:
+                    result.extend(statuses_in(item))
+            return result
+        return []
+
+    def visit(value, path="root", platform=""):
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, f"{path}[{index}]", platform)
+        elif isinstance(value, dict):
+            own_platform = platform
+            for key, item in value.items():
+                if re.sub(r"[^a-z]", "", str(key).lower()) in platform_keys and isinstance(item, str):
+                    own_platform = item
+                    break
+            for key, item in value.items():
+                normalized_key = re.sub(r"[^a-z]", "", str(key).lower())
+                if normalized_key in status_keys:
+                    states = statuses_in(item)
+                    if states:
+                        for state in states:
+                            found[own_platform or path] = state
+                visit(item, f"{path}.{key}", own_platform)
+
+    visit(payload)
+    if not found:
+        return None, {"platform_statuses": {}, "payload_shape": json_payload_shape(payload)}
+    severity = {"operational": 0, "problems": 1, "maintenance": 2, "outage": 3}
+    overall = max(found.values(), key=lambda state: severity[state])
+    return overall, {"platform_statuses": found, "payload_shape": json_payload_shape(payload)}
+
+
+def _timezone_from_token(token: str):
+    fixed_offsets = {
+        "UTC": 0, "GMT": 0, "CET": 1, "CEST": 2, "EST": -5, "EDT": -4,
+        "PST": -8, "PDT": -7, "BST": 1,
+    }
+    upper = token.upper()
+    if upper in fixed_offsets:
+        return timezone(timedelta(hours=fixed_offsets[upper])), upper
+    match = re.fullmatch(r"([+-])(\d{2}):?(\d{2})", upper)
+    if match:
+        hours, minutes_part = int(match.group(2)), int(match.group(3))
+        if minutes_part > 59 or hours > 14 or (hours == 14 and minutes_part):
+            return None, None
+        minutes = hours * 60 + minutes_part
+        offset = timedelta(minutes=minutes * (1 if match.group(1) == "+" else -1))
+        return timezone(offset), upper
+    return None, None
+
+
+def parse_maintenance_notice(document: str) -> dict:
+    """Parse the current Help notice; times without an explicit zone stay unverified."""
+    parser = PageSignals()
+    parser.feed(document)
+    text = re.sub(r"\s+", " ", " ".join(parser.text))
+    notice = {
+        "found": bool(re.search(r"maintenance|expected downtime", text, re.IGNORECASE)),
+        "completed": bool(re.search(
+            r"\b(?:the\s+)?maintenance\s+(?:has\s+(?:now\s+)?(?:been\s+)?completed|"
+            r"is\s+complete|has\s+concluded|is\s+over)\b|"
+            r"\bservers?\s+(?:are|is)\s+back\s+(?:online|up)\b",
+            text, re.IGNORECASE,
+        )),
+        "timezone_unverified": False, "timezone": None, "raw_time": None,
+        "start_utc": None, "expected_end_utc": None,
+        "expected_downtime_minutes": None, "extension_minutes": 0,
+        "scheduled_date": None, "parse_result": "notice_not_found",
+    }
+    if not notice["found"]:
+        return notice
+    month = r"January|February|March|April|May|June|July|August|September|October|November|December"
+    date_patterns = (
+        rf"\b(?P<month>{month})\s+(?P<day>\d{{1,2}}),?\s+(?P<year>\d{{4}})\b",
+        rf"\b(?P<day>\d{{1,2}})\s+(?P<month>{month})\s+(?P<year>\d{{4}})\b",
+    )
+    date_match = min((match for pattern in date_patterns if (match := re.search(pattern, text, re.IGNORECASE))), key=lambda match: match.start(), default=None)
+    time_match = None
+    if date_match:
+        time_match = re.search(
+            r"\b(?:from|at)\s+(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<ampm>AM|PM)?\s*"
+            r"(?P<zone>UTC|GMT|CET|CEST|EST|EDT|PST|PDT|BST|[+-]\d{2}:?\d{2})?\b",
+            text[date_match.end():], re.IGNORECASE,
+        )
+    duration_match = re.search(
+        r"(?:expected|estimated)\s+downtime\s*(?::|is|of)?\s*(?P<hours>\d+)\s*hours?(?:\(s\))?"
+        r"(?:\s*(?:and\s*)?(?P<minutes>\d+)\s*minutes?)?",
+        text, re.IGNORECASE,
+    )
+    explicit_end_match = re.search(
+        r"\b(?:expected\s+(?:to\s+)?(?:end|finish|return)(?:\s+time)?|new\s+end\s+time|"
+        r"(?:will\s+)?ends?\s+at|until)\s*(?:is|:)?\s*(?:at\s+)?"
+        r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<ampm>AM|PM)?\s*"
+        r"(?P<zone>UTC|GMT|CET|CEST|EST|EDT|PST|PDT|BST|[+-]\d{2}:?\d{2})\b",
+        text, re.IGNORECASE,
+    )
+    extension_minutes = 0
+    for match in re.finditer(
+        r"extended\s+by\s+(?:approximately\s+|approx\.?\s*|about\s+)?(?P<hours>\d+)\s*hours?(?:\(s\))?"
+        r"(?:\s*(?:and\s*)?(?P<minutes>\d+)\s*minutes?)?",
+        text, re.IGNORECASE,
+    ):
+        extension_minutes += int(match.group("hours")) * 60 + int(match.group("minutes") or 0)
+    notice["extension_minutes"] = extension_minutes
+    if not date_match or not time_match:
+        notice["parse_result"] = "maintenance_notice_without_parseable_start"
+        return notice
+    zone_token = time_match.group("zone")
+    notice["raw_time"] = text[date_match.end():date_match.end() + time_match.end()]
+    notice["timezone"] = zone_token.upper() if zone_token else None
+    notice["timezone_unverified"] = zone_token is None
+    if not duration_match and not explicit_end_match:
+        notice["parse_result"] = "maintenance_notice_without_duration"
+        return notice
+    try:
+        date = datetime.strptime(
+            f"{date_match.group('month')} {date_match.group('day')} {date_match.group('year')}",
+            "%B %d %Y",
+        ).date()
+        notice["scheduled_date"] = date.isoformat()
+        hour = int(time_match.group("hour"))
+        minute = int(time_match.group("minute"))
+        ampm = time_match.group("ampm")
+        if ampm:
+            hour %= 12
+        if ampm and ampm.upper() == "PM":
+            hour += 12
+        if hour > 23 or minute > 59:
+            raise ValueError("Invalid maintenance time")
+        if duration_match:
+            notice["expected_downtime_minutes"] = int(duration_match.group("hours")) * 60 + int(duration_match.group("minutes") or 0)
+        if zone_token:
+            tz, normalized_zone = _timezone_from_token(zone_token)
+            if not tz:
+                notice["timezone_unverified"] = True
+                notice["timezone"] = None
+            else:
+                local_start = datetime(date.year, date.month, date.day, hour, minute, tzinfo=tz)
+                start_utc = local_start.astimezone(timezone.utc)
+                expected_ends = []
+                duration = (notice["expected_downtime_minutes"] or 0) + notice["extension_minutes"]
+                if 0 < duration <= 72 * 60:
+                    expected_ends.append(start_utc + timedelta(minutes=duration))
+                if explicit_end_match:
+                    end_tz, _ = _timezone_from_token(explicit_end_match.group("zone"))
+                    end_hour = int(explicit_end_match.group("hour"))
+                    end_minute = int(explicit_end_match.group("minute"))
+                    end_ampm = explicit_end_match.group("ampm")
+                    if end_ampm:
+                        end_hour %= 12
+                        if end_ampm.upper() == "PM":
+                            end_hour += 12
+                    if end_hour > 23 or end_minute > 59:
+                        raise ValueError("Invalid maintenance end time")
+                    local_end = datetime(date.year, date.month, date.day, end_hour, end_minute, tzinfo=end_tz)
+                    end_utc = local_end.astimezone(timezone.utc)
+                    if end_utc <= start_utc:
+                        end_utc += timedelta(days=1)
+                    expected_ends.append(end_utc)
+                if expected_ends and max(expected_ends) - start_utc <= timedelta(hours=72):
+                    notice["start_utc"] = start_utc.isoformat(timespec="seconds")
+                    notice["expected_end_utc"] = max(expected_ends).isoformat(timespec="seconds")
+        if notice["timezone_unverified"]:
+            notice["parse_result"] = "timezone_unverified"
+        elif notice["start_utc"]:
+            notice["parse_result"] = "scheduled_window_parsed"
+        else:
+            notice["parse_result"] = "invalid_or_out_of_range_duration"
+    except (ValueError, OverflowError):
+        notice["parse_result"] = "unparseable_notice"
+    return notice
+
+
+def resolve_observed_status(live_candidates: list[tuple[str, str, str, str]], notice: dict | None,
+                            previous_known: str, now: datetime | None = None) -> dict:
+    """Apply the conservative precedence rules to live and scheduled signals."""
+    now = now or datetime.now(timezone.utc)
+    live = next((item for item in live_candidates if item[1] == "live_payload"), None)
+    if live:
+        status, provenance, source, reason = live
+        return {"status": status, "provenance": provenance, "source": source, "reason": reason}
+    if notice and notice.get("completed"):
+        return {
+            "status": "operational", "provenance": "help_notice", "source": MAINTENANCE_URL,
+            "reason": "Ubisoft's maintenance notice explicitly says maintenance is complete.",
+        }
+    if notice and notice.get("start_utc") and notice.get("expected_end_utc"):
+        start = datetime.fromisoformat(notice["start_utc"])
+        end = datetime.fromisoformat(notice["expected_end_utc"])
+        if start <= now < end:
+            return {
+                "status": "maintenance", "provenance": "help_notice", "source": MAINTENANCE_URL,
+                "reason": "Current time falls within Ubisoft's explicitly zoned maintenance window.",
+            }
+        if previous_known == "maintenance" and now >= end:
+            return {
+                "status": "verifying", "provenance": "window_elapsed", "source": MAINTENANCE_URL,
+                "reason": "Expected maintenance end passed without a confirmed recovery signal.",
+            }
+    if previous_known == "maintenance":
+        return {
+            "status": "verifying", "provenance": "window_elapsed", "source": MAINTENANCE_URL,
+            "reason": "Recovery has not been confirmed; remaining in verification.",
+        }
+    if notice and notice.get("timezone_unverified"):
+        return {
+            "status": "unknown", "provenance": "help_notice", "source": MAINTENANCE_URL,
+            "reason": "A maintenance notice was found, but its timestamp has no timezone; schedule is unverified.",
+        }
+    return {
+        "status": "unknown", "provenance": "empty_payload", "source": WIDGET_URL,
+        "reason": "No confirmed live status or safely timed maintenance notice was found.",
+    }
+
+
+SAFE_RESPONSE_HEADERS = ("content-type", "date", "last-modified", "etag", "cache-control", "age", "x-cache")
+
+
+def safe_source_url(url: str | None) -> str | None:
+    """Keep source diagnostics useful without exposing credentials or query values."""
+    if not url:
         return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        query = urlencode([(key, "[redacted]") for key, _ in parse_qsl(parts.query, keep_blank_values=True)])
+        return urlunsplit((parts.scheme, host, parts.path, query, ""))
+    except (TypeError, ValueError):
+        return "[redacted source URL]"
 
-    text_states = state_from_text(" ".join(parser.text))
-    distinct = list(dict.fromkeys(text_states))
-    if len(distinct) == 1:
-        return distinct[0]
-    if not distinct:
-        return None
-    counts = {state: text_states.count(state) for state in distinct}
-    top = max(counts.values())
-    winners = [state for state, count in counts.items() if count == top]
-    return winners[0] if top > 1 and len(winners) == 1 else None
 
-
-def fetch_page(url: str) -> str:
+def fetch_source(url: str) -> tuple[str, dict]:
     request = Request(url, headers={
         "User-Agent": "Division2StatusWatch/1.0 (self-hosted status monitor)",
         "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         "Cache-Control": "no-cache",
     })
-    with urlopen(request, timeout=25) as response:
-        return response.read(2_000_000).decode(
-            response.headers.get_content_charset() or "utf-8", errors="replace"
-        )
+    try:
+        with urlopen(request, timeout=25) as response:
+            body = response.read(2_000_000)
+            headers = {key.lower(): value for key, value in response.headers.items() if key.lower() in SAFE_RESPONSE_HEADERS}
+            charset = response.headers.get_content_charset() or "utf-8"
+            return body.decode(charset, errors="replace"), {
+                "http_status": response.status, "response_headers": headers,
+                "content_type": response.headers.get("Content-Type"), "error": None,
+            }
+    except HTTPError as exc:
+        body = exc.read(2_000_000)
+        headers = {key.lower(): value for key, value in exc.headers.items() if key.lower() in SAFE_RESPONSE_HEADERS} if exc.headers else {}
+        return body.decode("utf-8", errors="replace"), {
+            "http_status": exc.code, "response_headers": headers,
+            "content_type": exc.headers.get("Content-Type") if exc.headers else None,
+            "error": f"HTTP {exc.code} {exc.reason}",
+        }
+    except (URLError, TimeoutError, OSError, ValueError) as exc:
+        return "", {"http_status": None, "response_headers": {}, "content_type": None, "error": str(exc)}
 
 
-def check_ubisoft() -> tuple[str | None, str | None, str]:
-    errors = []
-    for url in (WIDGET_URL, PAGE_URL):
-        try:
-            status = detect_live_status(fetch_page(url))
+def check_ubisoft(previous_known: str = "unknown", previous_schedule: dict | None = None) -> dict:
+    diagnostics = {}
+    candidates = []
+
+    if STATUS_API_URL:
+        body, meta = fetch_source(STATUS_API_URL)
+        record = {"url": safe_source_url(STATUS_API_URL), "last_poll_utc": now_iso(), **meta}
+        if meta["http_status"] and 200 <= meta["http_status"] < 300:
+            record["last_successful_poll_utc"] = record["last_poll_utc"]
+            try:
+                payload = json.loads(body)
+                status, structure = parse_live_api_payload(payload)
+                record.update({"parse_result": "status_found" if status else "empty_or_unrecognized_payload", **structure})
+                record["empty_payload_count"] = 0 if status else 1
+                if status:
+                    candidates.append((status, "live_payload", safe_source_url(STATUS_API_URL), "Explicit status fields found in the JSON response."))
+            except (json.JSONDecodeError, TypeError) as exc:
+                record.update({"parse_result": "invalid_json", "parse_error": str(exc), "empty_payload_count": 1})
+        else:
+            record.update({"parse_result": "http_error", "empty_payload_count": 0})
+        diagnostics["live_api"] = record
+    else:
+        diagnostics["live_api"] = {"url": None, "parse_result": "not_configured", "empty_payload_count": 0}
+
+    for key, url in (("widget", WIDGET_URL), ("status_page", PAGE_URL)):
+        body, meta = fetch_source(url)
+        record = {"url": safe_source_url(url), "last_poll_utc": now_iso(), **meta}
+        if meta["http_status"] and 200 <= meta["http_status"] < 300:
+            record["last_successful_poll_utc"] = record["last_poll_utc"]
+            status = detect_live_status(body)
+            record["parse_result"] = "status_found" if status else "empty_or_legend_only"
+            record["empty_payload_count"] = 0 if status else 1
+            record["legend_states"] = state_from_text(" ".join(PageSignalsText(body)))
             if status:
-                return status, None, url
-            errors.append(f"{url}: no unambiguous live status found")
-        except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
-            errors.append(f"{url}: {exc}")
-    return None, "; ".join(errors), WIDGET_URL
+                candidates.append((status, "live_payload", safe_source_url(url), "An unambiguous status was found in the Ubisoft status page."))
+        else:
+            record.update({"parse_result": "http_error", "empty_payload_count": 0})
+        diagnostics[key] = record
+
+    notice_body, notice_meta = fetch_source(MAINTENANCE_URL)
+    notice_record = {"url": safe_source_url(MAINTENANCE_URL), "last_poll_utc": now_iso(), **notice_meta}
+    notice = None
+    if notice_meta["http_status"] and 200 <= notice_meta["http_status"] < 300:
+        notice_record["last_successful_poll_utc"] = notice_record["last_poll_utc"]
+        notice = parse_maintenance_notice(notice_body)
+        notice_record.update(notice)
+        if notice["completed"]:
+            candidates.append(("operational", "help_notice", MAINTENANCE_URL, "Ubisoft's maintenance notice explicitly says maintenance is complete."))
+        elif notice["start_utc"] and notice["expected_end_utc"]:
+            start = datetime.fromisoformat(notice["start_utc"])
+            end = datetime.fromisoformat(notice["expected_end_utc"])
+            if previous_schedule and previous_schedule.get("start_utc") == notice["start_utc"]:
+                old_end = previous_schedule.get("expected_end_utc")
+                if old_end:
+                    end = max(end, datetime.fromisoformat(old_end))
+                    notice["expected_end_utc"] = end.isoformat(timespec="seconds")
+                    notice_record["expected_end_utc"] = notice["expected_end_utc"]
+            now = datetime.now(timezone.utc)
+            if start <= now < end:
+                candidates.append(("maintenance", "help_notice", MAINTENANCE_URL, "Current time falls within Ubisoft's explicitly zoned maintenance window."))
+            elif previous_known == "maintenance" and now >= end:
+                candidates.append(("verifying", "window_elapsed", MAINTENANCE_URL, "Expected maintenance end passed without a confirmed recovery signal."))
+    elif previous_known == "maintenance":
+        candidates.append(("verifying", "error", MAINTENANCE_URL, "The maintenance notice is unavailable; recovery is unverified."))
+    diagnostics["help_notice"] = notice_record
+
+    resolved = resolve_observed_status(candidates, notice, previous_known)
+    status, provenance, source, reason = (
+        resolved["status"], resolved["provenance"], resolved["source"], resolved["reason"]
+    )
+    if status == "unknown" and all(d.get("error") for d in diagnostics.values() if d.get("url")):
+        resolved["provenance"] = provenance = "error"
+    errors = [f"{key}: {value['error']}" for key, value in diagnostics.items() if value.get("error")]
+    error = "; ".join(errors) or None
+    return {
+        "status": status, "provenance": provenance, "source": source,
+        "reason": reason, "error": error, "diagnostics": diagnostics,
+        "scheduled_maintenance": notice,
+    }
+
+
+def PageSignalsText(document: str) -> list[str]:
+    parser = PageSignals()
+    parser.feed(document)
+    return parser.text
 
 
 def send_email(settings: dict, subject: str, body: str) -> None:
@@ -347,13 +704,20 @@ def notify_status(settings: dict, status: str) -> None:
 
 
 class Monitor:
-    def __init__(self):
+    def __init__(self, start_worker: bool = True):
         self.lock = threading.RLock()
         self.check_lock = threading.Lock()
         self.wake = threading.Event()
         self.state = get_initial_state()
         self.settings = get_settings()
-        threading.Thread(target=self._run, daemon=True).start()
+        self.worker = None
+        if start_worker:
+            self.start()
+
+    def start(self):
+        if self.worker is None:
+            self.worker = threading.Thread(target=self._run, daemon=True)
+            self.worker.start()
 
     def public_snapshot(self) -> dict:
         with self.lock:
@@ -368,6 +732,29 @@ class Monitor:
             safe["has_whatsapp_access_token"] = bool(s["whatsapp_access_token"])
             safe["has_gotify_app_token"] = bool(s["gotify_app_token"])
             return {"state": self.state.copy(), "settings": safe}
+
+    def health_snapshot(self) -> dict:
+        with self.lock:
+            state = self.state.copy()
+            sources = state.get("sources", {}).copy()
+            return {
+                "ok": True,
+                "checked_at_utc": now_iso(),
+                "last_poll_utc": state.get("last_checked"),
+                "last_successful_poll_utc": max(
+                    (item.get("last_successful_poll_utc") for item in sources.values() if item.get("last_successful_poll_utc")),
+                    default=None,
+                ),
+                "current_state": state.get("status", "unknown"),
+                "last_confirmed_state": state.get("last_known_status", "unknown"),
+                "source": state.get("source"),
+                "provenance": state.get("provenance"),
+                "reason": state.get("reason"),
+                "sources": sources,
+                "last_error": state.get("error"),
+                "empty_payload_count": sum(int(item.get("empty_payload_count", 0)) for item in sources.values()),
+                "transitions": state.get("transitions", [])[-25:],
+            }
 
     def save_settings(self, incoming: dict) -> dict:
         with self.lock:
@@ -450,23 +837,77 @@ class Monitor:
         if not self.check_lock.acquire(blocking=False):
             return self.public_snapshot()
         try:
-            status, error, source = check_ubisoft()
             with self.lock:
-                previous = self.state.get("last_known_status", "unknown")
+                previous_known = self.state.get("last_known_status", "unknown")
+                previous_schedule = self.state.get("scheduled_maintenance")
+            try:
+                result = check_ubisoft(previous_known, previous_schedule)
+            except Exception as exc:
+                log.exception("Status source processing failed")
+                fallback_status = "verifying" if previous_known == "maintenance" else "unknown"
+                fallback_source = MAINTENANCE_URL if fallback_status == "verifying" else WIDGET_URL
+                result = {
+                    "status": fallback_status, "provenance": "error", "source": fallback_source,
+                    "reason": "Status processing failed; recovery is not confirmed.", "error": str(exc),
+                    "diagnostics": self.state.get("sources", {}).copy(),
+                    "scheduled_maintenance": previous_schedule,
+                }
+                result["diagnostics"]["monitor"] = {
+                    "url": None, "last_poll_utc": now_iso(), "parse_result": "processor_exception",
+                    "error": str(exc), "empty_payload_count": 0,
+                }
+            status = result["status"]
+            with self.lock:
+                previous_current = self.state.get("status", "unknown")
+                previous_known = self.state.get("last_known_status", "unknown")
                 checked = now_iso()
+                diagnostics = result["diagnostics"]
+                old_sources = self.state.get("sources", {})
+                for name, item in diagnostics.items():
+                    old_record = old_sources.get(name, {})
+                    old_empty = int(old_record.get("empty_payload_count", 0))
+                    if (not item.get("last_successful_poll_utc") and old_record.get("url") == item.get("url")
+                            and old_record.get("last_successful_poll_utc")):
+                        item["last_successful_poll_utc"] = old_record["last_successful_poll_utc"]
+                    if item.get("parse_result") in (
+                        "empty_or_legend_only", "empty_or_unrecognized_payload", "invalid_json", "notice_not_found",
+                    ):
+                        item["empty_payload_count"] = old_empty + 1
+                    elif item.get("error"):
+                        item["empty_payload_count"] = old_empty
+                    else:
+                        item["empty_payload_count"] = 0
                 self.state.update({
-                    "status": status or "unknown", "last_checked": checked,
-                    "source": source, "error": error,
+                    "status": status, "last_checked": checked,
+                    "source": result["source"], "provenance": result["provenance"],
+                    "reason": result["reason"], "error": result["error"],
+                    "sources": diagnostics, "scheduled_maintenance": result["scheduled_maintenance"],
                 })
-                if status:
-                    if status != previous:
+                if status in ALERT_STATES:
+                    if status != previous_known:
                         self.state["last_change"] = checked
-                        if previous in ALERT_STATES and status in self.settings["notify_statuses"]:
+                        if previous_known in ALERT_STATES and status in self.settings["notify_statuses"]:
                             self.state["pending_notification"] = status
                         else:
                             self.state["pending_notification"] = None
                         self.state["notification_error"] = None
                     self.state["last_known_status"] = status
+                if status != previous_current:
+                    transitions = self.state.get("transitions", [])
+                    source_diagnostic = next(
+                        (item for item in diagnostics.values() if item.get("url") == result["source"]),
+                        None,
+                    )
+                    transitions.append({
+                        "previous_state": previous_current,
+                        "new_state": status,
+                        "source": result["provenance"],
+                        "timestamp_utc": checked,
+                        "reason": result["reason"],
+                        "source_diagnostics": source_diagnostic,
+                    })
+                    self.state["transitions"] = transitions[-100:]
+                    log.info("Status transition %s -> %s via %s", previous_current, status, result["provenance"])
                 write_json(STATE_PATH, self.state)
                 settings = self.settings.copy()
                 pending = self.state.get("pending_notification")
@@ -499,14 +940,38 @@ class Monitor:
 
     def _run(self):
         while True:
-            self.check_once()
+            try:
+                self.check_once()
+            except Exception:
+                log.exception("Monitor poll failed unexpectedly")
             with self.lock:
                 seconds = self.settings["interval_minutes"] * 60
+                notice = self.state.get("scheduled_maintenance") or {}
+                notice_day = notice.get("scheduled_date") == datetime.now(timezone.utc).date().isoformat()
+                if self.state.get("status") in ("maintenance", "verifying") or notice_day:
+                    seconds = min(seconds, ACTIVE_POLL_SECONDS)
+                schedule = self.state.get("scheduled_maintenance") or {}
+                if schedule.get("start_utc"):
+                    until_start = (datetime.fromisoformat(schedule["start_utc"]) - datetime.now(timezone.utc)).total_seconds()
+                    if 0 < until_start <= 24 * 60 * 60:
+                        seconds = min(seconds, max(30, until_start - ACTIVE_POLL_SECONDS))
             self.wake.wait(seconds)
             self.wake.clear()
 
 
-MONITOR = Monitor()
+MONITOR = Monitor(start_worker=False)
+
+
+def health_client_allowed(remote_addr: str) -> bool:
+    try:
+        address = ipaddress.ip_address(remote_addr)
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if address.is_loopback or address.is_private or address.is_link_local:
+            return True
+        return address in ipaddress.ip_network("100.64.0.0/10")
+    except ValueError:
+        return False
 
 INDEX_HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#10171d"><link rel="icon" type="image/png" href="/favicon.png"><title>The Division 2 Status Watch</title>
@@ -520,7 +985,7 @@ main{width:min(960px,calc(100% - 32px));margin:44px auto 72px}header{display:fle
 .status-card{display:grid;grid-template-columns:1fr auto;gap:20px;align-items:center;margin-bottom:18px}.label{color:var(--muted);font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.09em}
 .status-name{font-size:28px;font-weight:760;letter-spacing:-.03em;margin:2px 0}.status-sub{color:var(--muted);font-size:13px}
 .status-pill{border:1px solid var(--line);border-radius:999px;padding:8px 12px;font-size:12px;font-weight:750;text-transform:uppercase;letter-spacing:.08em;white-space:nowrap}
-.status-pill.operational,.status-pill.online{color:var(--green);border-color:#39795f}.status-pill.maintenance,.status-pill.problems{color:var(--amber);border-color:#7d673c}.status-pill.outage{color:var(--red);border-color:#7b4242}.status-pill.unknown{color:var(--muted)}
+.status-pill.operational,.status-pill.online{color:var(--green);border-color:#39795f}.status-pill.maintenance,.status-pill.problems,.status-pill.verifying{color:var(--amber);border-color:#7d673c}.status-pill.outage{color:var(--red);border-color:#7b4242}.status-pill.unknown{color:var(--muted)}
 .columns{display:grid;grid-template-columns:1.05fr .95fr;gap:18px;align-items:start}h2{margin:0 0 4px;font-size:19px;letter-spacing:-.02em}.intro{color:var(--muted);margin:0 0 20px;font-size:13px}
 .field{margin:0 0 14px}label{display:block;font-size:13px;font-weight:650;margin-bottom:6px}
 input,select{width:100%;border:1px solid #3a4a55;border-radius:9px;background:#111a20;color:var(--text);padding:10px 11px;font:inherit;outline:none}
@@ -539,7 +1004,7 @@ button{border:0;border-radius:9px;background:#88baff;color:#0c1820;font:750 14px
 @media(max-width:420px){.status-card{grid-template-columns:1fr}.status-pill{justify-self:start}.inline{grid-template-columns:1fr;gap:0}}
 </style></head><body><main>
 <header><div><div class="eyebrow">Self-hosted game monitor</div><h1>The Division 2 Status Watch</h1></div><div class="logo" aria-hidden="true">D2</div></header>
-<section class="card status-card" aria-live="polite"><div><div class="label">Ubisoft server status</div><div id="status-name" class="status-name">Checking…</div><div id="status-sub" class="status-sub">Waiting for the first check</div></div><div id="status-pill" class="status-pill unknown">Unknown</div></section>
+<section class="card status-card" aria-live="polite"><div><div class="label">Ubisoft server status</div><div id="status-name" class="status-name">Checking…</div><div id="status-sub" class="status-sub">Waiting for the first check</div></div><div id="status-pill" class="status-pill unknown">Unknown / Unverified</div></section>
 <div class="columns"><section class="card"><h2>Monitor settings</h2><p class="intro">Choose how often to check, which statuses to alert for, and where to send notifications.</p>
 <form id="settings-form"><div class="field"><label for="interval">Check interval</label><select id="interval" name="interval_minutes">
 <option value="3">Every 3 minutes</option><option value="5">Every 5 minutes</option><option value="10">Every 10 minutes</option><option value="15">Every 15 minutes</option><option value="20">Every 20 minutes</option><option value="25">Every 25 minutes</option><option value="30">Every 30 minutes</option><option value="60">Every 60 minutes</option>
@@ -564,22 +1029,22 @@ button{border:0;border-radius:9px;background:#88baff;color:#0c1820;font:750 14px
 <div class="actions"><button id="save-button" type="submit">Save settings</button><div id="message" class="message" role="status"></div></div></form></section>
 <aside class="card"><h2>Monitor details</h2><p class="intro">Alerts are sent once when Ubisoft changes to a status you selected.</p>
 <div class="info-list"><div class="info-row"><span>Last checked</span><strong id="last-checked">—</strong></div><div class="info-row"><span>Last status change</span><strong id="last-change">—</strong></div><div class="info-row"><span>Alert method</span><strong id="alert-method">Not set</strong></div></div>
-<div id="monitor-note" class="notice">If Ubisoft's page cannot be reached, the dashboard shows Unknown. If no unambiguous live status is found, it displays Online as the default and waits for the next check.</div>
+<div id="monitor-note" class="notice">The monitor never treats the status legend or an expected maintenance end time as proof that servers are Online. A notice without a timezone is marked unverified. After the expected end, the status remains Verifying until Ubisoft confirms recovery.</div>
 <a class="source" href="https://www.ubisoft.com/en-us/game/the-division/the-division-2/status" target="_blank" rel="noreferrer">Open Ubisoft status page ↗</a>
 <div class="actions"><button id="check-button" class="secondary" type="button">Check now</button></div></aside></div></main>
 <script>
 const form=document.getElementById('settings-form'),message=document.getElementById('message');
-const labels={operational:'Online (Operational)',online:'Online',maintenance:'Maintenance',problems:'Problems',outage:'Outage',unknown:'Unknown'};
+const labels={operational:'Online (Operational)',online:'Online',maintenance:'Maintenance',problems:'Problems',outage:'Outage',verifying:'Verifying / Potentially Extended',unknown:'Unknown / Unverified'};
 function time(v){if(!v)return '—';const d=new Date(v);return Number.isNaN(d.getTime())?v:d.toLocaleString()}
 function method(v){document.getElementById('email-settings').hidden=v!=='email';document.getElementById('whatsapp-settings').hidden=v!=='whatsapp';document.getElementById('gotify-settings').hidden=v!=='gotify';for(const r of document.querySelectorAll('input[name="method"]'))r.checked=r.value===v}
 function render(data,syncSettings=true){
   const s=data.state||{},c=data.settings||{},st=s.status||'unknown';
-  const fallbackOnline=st==='unknown'&&String(s.error||'').toLowerCase().includes('no unambiguous live status found');
-  const shownStatus=fallbackOnline?'online':st;
+  const shownStatus=st;
   document.getElementById('status-name').textContent=labels[shownStatus]||'Unknown';
   document.getElementById('status-pill').textContent=labels[shownStatus]||'Unknown';
   document.getElementById('status-pill').className='status-pill '+shownStatus;
-  document.getElementById('status-sub').textContent=s.last_checked?(s.notification_error||(fallbackOnline?'No unambiguous live status found; showing default Online.':s.error||('Updated '+time(s.last_checked)))):'Waiting for first check';
+  const detail=s.reason||s.error||'No confirmed status is available.';
+  document.getElementById('status-sub').textContent=s.last_checked?(s.notification_error?detail+' '+s.notification_error:detail+' Checked '+time(s.last_checked)):detail;
   document.getElementById('last-checked').textContent=time(s.last_checked);
   document.getElementById('last-change').textContent=time(s.last_change);
   if(!syncSettings)return;
@@ -630,6 +1095,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/health":
+            if not health_client_allowed(self.client_address[0]):
+                self.send_error(403, "Health endpoint is restricted to local and Tailscale clients")
+                return
+            if not self.authorized():
+                return
+            self.json_response(200, MONITOR.health_snapshot())
+            return
         if not self.authorized():
             return
         if self.path == "/api/status":
@@ -692,6 +1165,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    MONITOR.start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     log.info("The Division 2 Status Watch listening on port %s", PORT)
     server.serve_forever()

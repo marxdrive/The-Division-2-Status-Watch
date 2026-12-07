@@ -2,7 +2,9 @@
 
 A small web app and background monitor for The Division 2. It checks Ubisoft's status display every 3, 5, 10, 15, 20, 25, 30, or 60 minutes and can send a notification when the reported status changes to any status you select.
 
-The monitor reads the status widget linked from [Ubisoft's The Division 2 status page](https://www.ubisoft.com/en-us/game/the-division/the-division-2/status). If the page is reachable but does not expose a clear live status, the dashboard shows Online as its default and the monitor waits for the next check. If the page cannot be fetched, the dashboard shows Unknown. It does not treat the four-item status legend as the current game status.
+The monitor reads [Ubisoft's The Division 2 status page](https://www.ubisoft.com/en-us/game/the-division/the-division-2/status), its linked status widget, and Ubisoft's [maintenance notice](https://www.ubisoft.com/en-us/help/article/000117826). The static status legend is never treated as a live state. Maintenance notices are re-read on every poll; explicit timezones are normalized to UTC, while unlabelled times are marked `timezone_unverified` and never drive a timed state transition. An expected end time does not count as recovery: if it passes without a live operational response or explicit completion notice, the dashboard remains **Verifying / Potentially Extended** and does not send an Online alert. The app uses **Unknown / Unverified** when it cannot confirm any state.
+
+The public JSON endpoint has not yet been verified. If you capture its request URL in Edge DevTools and confirm it returns explicit per-platform status fields, set `UBISOFT_STATUS_API_URL` in Portainer to enable the structured JSON parser. It only interprets values found in status/state fields; it does not infer a state from legend labels.
 
 ## Deploy in Portainer
 
@@ -13,6 +15,10 @@ The monitor reads the status widget linked from [Ubisoft's The Division 2 status
 5. Choose the interval, select which status changes should trigger alerts, choose a notification method, enter the delivery settings, and save. Online (Operational) is selected by default to preserve the original recovery alert behaviour.
 
 The named division2-status-data volume stores settings and last status across restarts. The web page uses HTTP Basic Authentication. Put it behind HTTPS before exposing it to the public internet.
+
+## Health and diagnostics
+
+Open `http://SERVER-IP:3274/health` on a local or Tailscale connection and sign in with the Web App credentials. The endpoint reports the current state, reason/provenance, per-source poll times, HTTP status, safe response headers, parse result, empty-payload counts, and recent state transitions. It does not return cookies, authorization headers, or tokens. The monitor polls every three minutes while Maintenance or Verifying is active so it can notice revised maintenance notices sooner; otherwise it uses the configured interval.
 
 ## Android companion app
 
@@ -50,7 +56,10 @@ When upgrading from the previous WhatsApp setup, the saved recipient number is k
 - Select any combination of Online (Operational), Maintenance, Problems, and Outage. A notification is sent once when Ubisoft changes to a selected status; staying in that status does not repeat the alert.
 - Online (Operational) is selected by default, matching the previous recovery notification behaviour.
 - WhatsApp delivery uses Meta's Cloud API directly and sends approved template messages.
-- Temporary fetch failures show as Unknown; when no unambiguous live status is found, the dashboard displays Online as its default. Neither case counts as a status change.
+- The static status legend is never treated as a live status.
+- Maintenance notices with an explicit timezone are normalized to UTC. Unlabelled times remain unverified and do not drive timed state changes.
+- Passing an expected maintenance end time changes Maintenance to Verifying / Potentially Extended; it does not mark the game Online or send an Online notification.
+- Online is reported only when a live source explicitly reports operational status or Ubisoft's notice explicitly confirms completion. Missing or unreadable source data shows Unknown / Unverified.
+- Every observed state transition is recorded with its previous state, new state, source, UTC timestamp, and reason.
 - Notification credentials are stored in the persistent Docker volume and are not returned to the browser after saving.
 - The monitor reports what Ubisoft's page publishes; it cannot verify connectivity from a particular player's device or platform.
-
