@@ -21,6 +21,24 @@ import app
 
 
 class StatusLogicTests(unittest.TestCase):
+    def test_poll_interval_speeds_up_for_offline_states_and_restores_online(self):
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        for status in ("maintenance", "problems", "outage", "verifying"):
+            with self.subTest(status=status):
+                state = {"status": status, "last_known_status": status}
+                self.assertEqual(app.effective_poll_interval_minutes(state, 15, now), 3)
+
+        self.assertEqual(app.effective_poll_interval_minutes({
+            "status": "unknown", "last_known_status": "outage",
+        }, 15, now), 3)
+        self.assertEqual(app.effective_poll_interval_minutes({
+            "status": "unknown", "last_known_status": "operational",
+        }, 15, now), 15)
+        self.assertEqual(app.effective_poll_interval_minutes({
+            "status": "operational", "last_known_status": "operational",
+            "scheduled_maintenance": {"scheduled_date": "2026-12-07"},
+        }, 15, now), 15)
+
     def test_ubisoft_status_api_uses_public_game_status_app_id(self):
         self.assertEqual(
             app.UBISOFT_API_HEADERS["Ubi-AppId"],

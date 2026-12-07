@@ -18,7 +18,7 @@ The named division2-status-data volume stores settings and last status across re
 
 ## Health and diagnostics
 
-Open `http://SERVER-IP:3274/health` on a local or Tailscale connection and sign in with the Web App credentials. The endpoint reports the current state, reason/provenance, per-source poll times, HTTP status, safe response headers, parse result, empty-payload counts, and recent state transitions. It does not return cookies, authorization headers, or tokens. The monitor polls every three minutes while Maintenance or Verifying is active so it can notice revised maintenance notices sooner; otherwise it uses the configured interval.
+Open `http://SERVER-IP:3274/health` on a local or Tailscale connection and sign in with the Web App credentials. The endpoint reports the current state, reason/provenance, per-source poll times, HTTP status, safe response headers, parse result, empty-payload counts, and recent state transitions. It does not return cookies, authorization headers, or tokens. The monitor uses the configured interval while Online, switches to three-minute checks during Maintenance, Problems, or Outage, and restores the configured interval when Online is confirmed. It keeps the faster checks while verifying recovery after an outage or while the last confirmed state remains non-Online.
 
 ## Android companion app
 
@@ -55,6 +55,7 @@ When upgrading from the previous WhatsApp setup, the saved recipient number is k
 - The first successful check records a baseline and does not send an alert.
 - Select any combination of Online (Operational), Maintenance, Problems, and Outage. A notification is sent once when Ubisoft changes to a selected status; staying in that status does not repeat the alert.
 - Online (Operational) is selected by default, matching the previous recovery notification behaviour.
+- Checks use the configured interval while Online and switch to every three minutes during Maintenance, Problems, or Outage. The user's saved interval is restored once Online returns.
 - WhatsApp delivery uses Meta's Cloud API directly and sends approved template messages.
 - The static status legend is never treated as a live status.
 - Maintenance notices with an explicit timezone are normalized to UTC. Unlabelled times remain unverified and do not drive timed state changes.

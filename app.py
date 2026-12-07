@@ -723,6 +723,22 @@ def notify_status(settings: dict, status: str) -> None:
         raise ValueError("Choose an alert method in Settings.")
 
 
+def effective_poll_interval_minutes(state: dict, user_interval: int, now: datetime | None = None) -> int:
+    """Poll rapidly while Ubisoft has a confirmed non-Online state; preserve the saved interval."""
+    now = now or datetime.now(timezone.utc)
+    status = state.get("status", "unknown")
+    last_known = state.get("last_known_status", "unknown")
+    if status in ("maintenance", "problems", "outage", "verifying"):
+        return 3
+    if status != "operational":
+        if last_known in ("maintenance", "problems", "outage"):
+            return 3
+        notice = state.get("scheduled_maintenance") or {}
+        if notice.get("scheduled_date") == now.date().isoformat():
+            return 3
+    return user_interval
+
+
 class Monitor:
     def __init__(self, start_worker: bool = True):
         self.lock = threading.RLock()
@@ -751,6 +767,9 @@ class Monitor:
             safe["has_smtp_password"] = bool(s["smtp_password"])
             safe["has_whatsapp_access_token"] = bool(s["whatsapp_access_token"])
             safe["has_gotify_app_token"] = bool(s["gotify_app_token"])
+            safe["effective_interval_minutes"] = effective_poll_interval_minutes(
+                self.state, s["interval_minutes"]
+            )
             return {"state": self.state.copy(), "settings": safe}
 
     def health_snapshot(self) -> dict:
@@ -767,6 +786,10 @@ class Monitor:
                 ),
                 "current_state": state.get("status", "unknown"),
                 "last_confirmed_state": state.get("last_known_status", "unknown"),
+                "configured_interval_minutes": self.settings["interval_minutes"],
+                "effective_interval_minutes": effective_poll_interval_minutes(
+                    state, self.settings["interval_minutes"]
+                ),
                 "source": state.get("source"),
                 "provenance": state.get("provenance"),
                 "reason": state.get("reason"),
@@ -965,11 +988,10 @@ class Monitor:
             except Exception:
                 log.exception("Monitor poll failed unexpectedly")
             with self.lock:
-                seconds = self.settings["interval_minutes"] * 60
-                notice = self.state.get("scheduled_maintenance") or {}
-                notice_day = notice.get("scheduled_date") == datetime.now(timezone.utc).date().isoformat()
-                if self.state.get("status") in ("maintenance", "verifying") or notice_day:
-                    seconds = min(seconds, ACTIVE_POLL_SECONDS)
+                interval_minutes = effective_poll_interval_minutes(
+                    self.state, self.settings["interval_minutes"]
+                )
+                seconds = interval_minutes * 60
                 schedule = self.state.get("scheduled_maintenance") or {}
                 if schedule.get("start_utc"):
                     until_start = (datetime.fromisoformat(schedule["start_utc"]) - datetime.now(timezone.utc)).total_seconds()
@@ -1028,7 +1050,7 @@ button{border:0;border-radius:9px;background:#88baff;color:#0c1820;font:750 14px
 <div class="columns"><section class="card"><h2>Monitor settings</h2><p class="intro">Choose how often to check, which statuses to alert for, and where to send notifications.</p>
 <form id="settings-form"><div class="field"><label for="interval">Check interval</label><select id="interval" name="interval_minutes">
 <option value="3">Every 3 minutes</option><option value="5">Every 5 minutes</option><option value="10">Every 10 minutes</option><option value="15">Every 15 minutes</option><option value="20">Every 20 minutes</option><option value="25">Every 25 minutes</option><option value="30">Every 30 minutes</option><option value="60">Every 60 minutes</option>
-</select></div><div class="field"><div class="section-title">Status change alerts</div><div class="hint">Send a notification when Ubisoft changes to any selected status. Online (Operational) is selected by default.</div><div class="status-options"><label class="status-option"><input type="checkbox" name="notify_statuses" value="operational"> Online (Operational)</label><label class="status-option"><input type="checkbox" name="notify_statuses" value="maintenance"> Maintenance</label><label class="status-option"><input type="checkbox" name="notify_statuses" value="problems"> Problems</label><label class="status-option"><input type="checkbox" name="notify_statuses" value="outage"> Outage</label></div></div><div class="field"><label>Notification delivery</label><div class="radio-row"><label class="radio"><input type="radio" name="method" value="email"> Email</label><label class="radio"><input type="radio" name="method" value="whatsapp"> WhatsApp</label><label class="radio"><input type="radio" name="method" value="gotify"> Gotify push</label></div></div>
+</select><div class="hint">This is used while Online. During Maintenance, Problems, or Outage, checks temporarily run every 3 minutes and return to this interval when Online returns.</div></div><div class="field"><div class="section-title">Status change alerts</div><div class="hint">Send a notification when Ubisoft changes to any selected status. Online (Operational) is selected by default.</div><div class="status-options"><label class="status-option"><input type="checkbox" name="notify_statuses" value="operational"> Online (Operational)</label><label class="status-option"><input type="checkbox" name="notify_statuses" value="maintenance"> Maintenance</label><label class="status-option"><input type="checkbox" name="notify_statuses" value="problems"> Problems</label><label class="status-option"><input type="checkbox" name="notify_statuses" value="outage"> Outage</label></div></div><div class="field"><label>Notification delivery</label><div class="radio-row"><label class="radio"><input type="radio" name="method" value="email"> Email</label><label class="radio"><input type="radio" name="method" value="whatsapp"> WhatsApp</label><label class="radio"><input type="radio" name="method" value="gotify"> Gotify push</label></div></div>
 <div id="email-settings" class="section" hidden><div class="section-title">Email delivery</div>
 <div class="field"><label for="email_to">Send alerts to</label><input id="email_to" name="email_to" type="email" autocomplete="email" placeholder="you@example.com"></div>
 <div class="inline"><div class="field"><label for="smtp_host">SMTP server</label><input id="smtp_host" name="smtp_host" placeholder="smtp.example.com"></div><div class="field"><label for="smtp_port">SMTP port</label><input id="smtp_port" name="smtp_port" type="number" min="1" max="65535" placeholder="587"></div></div>
@@ -1048,7 +1070,7 @@ button{border:0;border-radius:9px;background:#88baff;color:#0c1820;font:750 14px
 <div class="actions"><button id="test-gotify-button" class="secondary" type="button">Send test push</button><div id="gotify-test-message" class="message" role="status"></div></div></div>
 <div class="actions"><button id="save-button" type="submit">Save settings</button><div id="message" class="message" role="status"></div></div></form></section>
 <aside class="card"><h2>Monitor details</h2><p class="intro">Alerts are sent once when Ubisoft changes to a status you selected.</p>
-<div class="info-list"><div class="info-row"><span>Last checked</span><strong id="last-checked">—</strong></div><div class="info-row"><span>Last status change</span><strong id="last-change">—</strong></div><div class="info-row"><span>Alert method</span><strong id="alert-method">Not set</strong></div></div>
+<div class="info-list"><div class="info-row"><span>Last checked</span><strong id="last-checked">—</strong></div><div class="info-row"><span>Last status change</span><strong id="last-change">—</strong></div><div class="info-row"><span>Current check interval</span><strong id="effective-interval">—</strong></div><div class="info-row"><span>Alert method</span><strong id="alert-method">Not set</strong></div></div>
 <div id="monitor-note" class="notice">The monitor never treats the status legend or an expected maintenance end time as proof that servers are Online. A notice without a timezone is marked unverified. After the expected end, the status remains Verifying until Ubisoft confirms recovery.</div>
 <a class="source" href="https://www.ubisoft.com/en-us/game/the-division/the-division-2/status" target="_blank" rel="noreferrer">Open Ubisoft status page ↗</a>
 <div class="actions"><button id="check-button" class="secondary" type="button">Check now</button></div></aside></div></main>
@@ -1067,6 +1089,8 @@ function render(data,syncSettings=true){
   document.getElementById('status-sub').textContent=s.last_checked?(s.notification_error?detail+' '+s.notification_error:detail+' Checked '+time(s.last_checked)):detail;
   document.getElementById('last-checked').textContent=time(s.last_checked);
   document.getElementById('last-change').textContent=time(s.last_change);
+  const configuredInterval=Number(c.interval_minutes||5),effectiveInterval=Number(c.effective_interval_minutes||configuredInterval);
+  document.getElementById('effective-interval').textContent=`Every ${effectiveInterval} minutes${effectiveInterval<configuredInterval?' (temporary)':''}`;
   if(!syncSettings)return;
   document.getElementById('alert-method').textContent=c.method==='email'?'Email':c.method==='whatsapp'?'WhatsApp':c.method==='gotify'?'Gotify push':'Not set';
   document.getElementById('interval').value=String(c.interval_minutes||5);
