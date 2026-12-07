@@ -15,9 +15,10 @@ services:
       DATA_DIR: /data
       PORT: 8080
       LOG_LEVEL: INFO
-      UBISOFT_STATUS_API_URL: "${UBISOFT_STATUS_API_URL:-}"
+      UBISOFT_STATUS_API_URL: "${UBISOFT_STATUS_API_URL:-https://public-ubiservices.ubi.com/v1/applications/gameStatuses?applicationIds=6c6b8cd7-d901-4cd5-8279-07ba92088f06,6f220906-8a24-4b6a-a356-db5498501572,7d9bbf16-d76d-43e1-9e82-1e64b4dd5543,42e81559-1fbc-42cd-bd12-e42460f9aaeb}"
     volumes:
       - division2-status-data:/data
 
 volumes:
   division2-status-data:
+

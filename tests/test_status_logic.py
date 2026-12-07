@@ -63,6 +63,30 @@ class StatusLogicTests(unittest.TestCase):
         self.assertEqual(details["platform_statuses"]["PC"], "operational")
         self.assertEqual(details["platform_statuses"]["PlayStation"], "maintenance")
 
+    def test_ubisoft_game_statuses_api_maintenance_payload(self):
+        payload = {
+            "lastModifiedAt": "2026-12-07T11:37:30.707Z",
+            "gameStatuses": [
+                {"applicationId": "pc", "name": "The Division 2 - PC - LIVE", "platformType": "PC",
+                 "status": "interrupted", "isMaintenance": True, "impactedFeatures": []},
+                {"applicationId": "ps", "name": "The Division 2 - PS4 - LIVE", "platformType": "ORBIS",
+                 "status": "interrupted", "isMaintenance": True, "impactedFeatures": []},
+                {"applicationId": "xbox", "name": "The Division 2 - XBOXONE - LIVE", "platformType": "DURANGO",
+                 "status": "interrupted", "isMaintenance": True, "impactedFeatures": []},
+            ],
+        }
+        state, details = app.parse_live_api_payload(payload)
+        self.assertEqual(state, "maintenance")
+        self.assertEqual(details["platform_statuses"], {
+            "PC": "maintenance", "ORBIS": "maintenance", "DURANGO": "maintenance",
+        })
+
+    def test_interrupted_without_maintenance_flag_is_outage(self):
+        state, _ = app.parse_live_api_payload({
+            "gameStatuses": [{"platformType": "PC", "status": "interrupted", "isMaintenance": False}]
+        })
+        self.assertEqual(state, "outage")
+
     def test_json_legend_only_does_not_become_a_status(self):
         state, details = app.parse_live_api_payload({"legend": ["Online", "Maintenance"]})
         self.assertIsNone(state)
@@ -119,7 +143,7 @@ class StatusLogicTests(unittest.TestCase):
             "Maintenance extended by 2 hours.</p>"
         )
 
-        def fake_fetch(url):
+        def fake_fetch(url, extra_headers=None):
             body = notice_body if url == app.MAINTENANCE_URL else "<main>Operational Maintenance Problems Outage</main>"
             return body, {"http_status": 200, "response_headers": {}, "content_type": "text/html", "error": None}
 
@@ -220,7 +244,7 @@ class StatusLogicTests(unittest.TestCase):
         widget = "<main><span>Operational</span><span>Maintenance</span><span>Problems</span><span>Outage</span></main>"
         notice = "<p>December 7, 2026 from 8:30 AM. Expected downtime: 6 hour(s).</p>"
 
-        def fake_fetch(url):
+        def fake_fetch(url, extra_headers=None):
             body = notice if url == app.MAINTENANCE_URL else widget
             return body, {
                 "http_status": 200,
@@ -236,7 +260,7 @@ class StatusLogicTests(unittest.TestCase):
             app.STATE_PATH = app.DATA_DIR / "state.json"
             try:
                 monitor = app.Monitor(start_worker=False)
-                with mock.patch.object(app, "fetch_source", side_effect=fake_fetch), mock.patch.object(app, "MONITOR", monitor):
+                with mock.patch.object(app, "STATUS_API_URL", ""), mock.patch.object(app, "fetch_source", side_effect=fake_fetch), mock.patch.object(app, "MONITOR", monitor):
                     snapshot = monitor.check_once()
                     server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
                     worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -262,3 +286,4 @@ class StatusLogicTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

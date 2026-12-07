@@ -24,7 +24,13 @@ log = logging.getLogger("division2-watch")
 PAGE_URL = "https://www.ubisoft.com/en-us/game/the-division/the-division-2/status"
 WIDGET_URL = "https://ubistatic-a.akamaihd.net/0115/tctd2/status.html"
 MAINTENANCE_URL = "https://www.ubisoft.com/en-us/help/article/000117826"
-STATUS_API_URL = os.environ.get("UBISOFT_STATUS_API_URL", "").strip()
+DEFAULT_STATUS_API_URL = (
+    "https://public-ubiservices.ubi.com/v1/applications/gameStatuses?applicationIds="
+    "6c6b8cd7-d901-4cd5-8279-07ba92088f06,6f220906-8a24-4b6a-a356-db5498501572,"
+    "7d9bbf16-d76d-43e1-9e82-1e64b4dd5543,42e81559-1fbc-42cd-bd12-e42460f9aaeb"
+)
+STATUS_API_URL = os.environ.get("UBISOFT_STATUS_API_URL", DEFAULT_STATUS_API_URL).strip()
+UBISOFT_API_HEADERS = {"Ubi-AppId": "6f12511e-58a2-4e9a-83f1-01838b1950bb"}
 ACTIVE_POLL_SECONDS = 180
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 SETTINGS_PATH = DATA_DIR / "settings.json"
@@ -211,8 +217,18 @@ def json_payload_shape(value, depth: int = 0):
 def parse_live_api_payload(payload) -> tuple[str | None, dict]:
     """Read status values only from structured status/state fields, never legend text."""
     status_keys = {"status", "state", "currentstatus", "servicestatus", "overallstatus", "healthstatus"}
-    platform_keys = {"platform", "platformname", "system", "systemname", "client"}
+    platform_keys = {"platform", "platformname", "platformtype", "system", "systemname", "client"}
     found: dict[str, str] = {}
+
+    def contains_interrupted(value) -> bool:
+        if isinstance(value, str):
+            return re.sub(r"[^a-z]+", " ", value.lower()).strip() == "interrupted"
+        if isinstance(value, list):
+            return any(contains_interrupted(item) for item in value)
+        if isinstance(value, dict):
+            return any(contains_interrupted(item) for key, item in value.items()
+                       if re.sub(r"[^a-z]", "", str(key).lower()) in status_keys)
+        return False
 
     def statuses_in(value) -> list[str]:
         if isinstance(value, str):
@@ -242,6 +258,8 @@ def parse_live_api_payload(payload) -> tuple[str | None, dict]:
                 normalized_key = re.sub(r"[^a-z]", "", str(key).lower())
                 if normalized_key in status_keys:
                     states = statuses_in(item)
+                    if value.get("isMaintenance") is True and contains_interrupted(item):
+                        states = ["maintenance"]
                     if states:
                         for state in states:
                             found[own_platform or path] = state
@@ -458,12 +476,14 @@ def safe_source_url(url: str | None) -> str | None:
         return "[redacted source URL]"
 
 
-def fetch_source(url: str) -> tuple[str, dict]:
-    request = Request(url, headers={
+def fetch_source(url: str, extra_headers: dict | None = None) -> tuple[str, dict]:
+    request_headers = {
         "User-Agent": "Division2StatusWatch/1.0 (self-hosted status monitor)",
         "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         "Cache-Control": "no-cache",
-    })
+    }
+    request_headers.update(extra_headers or {})
+    request = Request(url, headers=request_headers)
     try:
         with urlopen(request, timeout=25) as response:
             body = response.read(2_000_000)
@@ -490,7 +510,7 @@ def check_ubisoft(previous_known: str = "unknown", previous_schedule: dict | Non
     candidates = []
 
     if STATUS_API_URL:
-        body, meta = fetch_source(STATUS_API_URL)
+        body, meta = fetch_source(STATUS_API_URL, UBISOFT_API_HEADERS)
         record = {"url": safe_source_url(STATUS_API_URL), "last_poll_utc": now_iso(), **meta}
         if meta["http_status"] and 200 <= meta["http_status"] < 300:
             record["last_successful_poll_utc"] = record["last_poll_utc"]
@@ -1173,3 +1193,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

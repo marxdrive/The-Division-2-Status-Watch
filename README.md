@@ -2,9 +2,9 @@
 
 A small web app and background monitor for The Division 2. It checks Ubisoft's status display every 3, 5, 10, 15, 20, 25, 30, or 60 minutes and can send a notification when the reported status changes to any status you select.
 
-The monitor reads [Ubisoft's The Division 2 status page](https://www.ubisoft.com/en-us/game/the-division/the-division-2/status), its linked status widget, and Ubisoft's [maintenance notice](https://www.ubisoft.com/en-us/help/article/000117826). The static status legend is never treated as a live state. Maintenance notices are re-read on every poll; explicit timezones are normalized to UTC, while unlabelled times are marked `timezone_unverified` and never drive a timed state transition. An expected end time does not count as recovery: if it passes without a live operational response or explicit completion notice, the dashboard remains **Verifying / Potentially Extended** and does not send an Online alert. The app uses **Unknown / Unverified** when it cannot confirm any state.
+The monitor reads Ubisoft's live `gameStatuses` JSON endpoint for PC, PlayStation, and Xbox, as well as [Ubisoft's The Division 2 status page](https://www.ubisoft.com/en-us/game/the-division/the-division-2/status), its linked status widget, and Ubisoft's [maintenance notice](https://www.ubisoft.com/en-us/help/article/000117826). The endpoint is enabled by default in compose and is the source of explicit per-platform states; it sends Ubisoft's public `Ubi-AppId` request header. The static status legend is never treated as a live state. The API's `interrupted` status is treated as Maintenance only when Ubisoft also sets `isMaintenance: true`; otherwise it is treated as an outage. Maintenance notices are re-read on every poll; explicit timezones are normalized to UTC, while unlabelled times are marked `timezone_unverified` and never drive a timed state transition. An expected end time does not count as recovery: if it passes without a live operational response or explicit completion notice, the dashboard remains **Verifying / Potentially Extended** and does not send an Online alert. The app uses **Unknown / Unverified** when it cannot confirm any state.
 
-The public JSON endpoint has not yet been verified. If you capture its request URL in Edge DevTools and confirm it returns explicit per-platform status fields, set `UBISOFT_STATUS_API_URL` in Portainer to enable the structured JSON parser. It only interprets values found in status/state fields; it does not infer a state from legend labels.
+The request URL can be overridden by setting `UBISOFT_STATUS_API_URL` in Portainer. Leave it unset to use the verified default. The monitor records HTTP status, content type, parse result, and per-platform state in `/health`; it does not infer a live state from legend labels.
 
 ## Deploy in Portainer
 
@@ -63,3 +63,4 @@ When upgrading from the previous WhatsApp setup, the saved recipient number is k
 - Every observed state transition is recorded with its previous state, new state, source, UTC timestamp, and reason.
 - Notification credentials are stored in the persistent Docker volume and are not returned to the browser after saving.
 - The monitor reports what Ubisoft's page publishes; it cannot verify connectivity from a particular player's device or platform.
+
