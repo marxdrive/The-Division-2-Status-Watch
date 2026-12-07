@@ -21,6 +21,12 @@ import app
 
 
 class StatusLogicTests(unittest.TestCase):
+    def test_ubisoft_status_api_uses_public_game_status_app_id(self):
+        self.assertEqual(
+            app.UBISOFT_API_HEADERS["Ubi-AppId"],
+            "f612511e-58a2-4e9a-831f-61838b1950bb",
+        )
+
     def test_static_legend_is_not_a_live_state(self):
         html = """<main><img alt="Operational"><span>Operational</span>
         <img alt="Maintenance"><span>Maintenance</span><img alt="Problems"><span>Problems</span>
